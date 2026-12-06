@@ -1,0 +1,41 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListBucketScopedToDatasetAndArtifacts",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketPublicAccessBlock"
+      ],
+      "Resource": "arn:aws:s3:::YOUR-PRIVATE-BUCKET-NAME",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "dataset",
+            "dataset/*",
+            "artifacts",
+            "artifacts/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ReadOnlyDatasetAccess",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::YOUR-PRIVATE-BUCKET-NAME/dataset/*"
+    },
+    {
+      "Sid": "ModelArtifactsReadWrite",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::YOUR-PRIVATE-BUCKET-NAME/artifacts/*"
+    }
+  ]
+}
