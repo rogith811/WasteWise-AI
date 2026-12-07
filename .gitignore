@@ -1,0 +1,28 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Virtual environments & caches
+.venv/
+venv/
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Raw dataset lives in private Amazon S3 (do not commit to GitHub)
+data/
+
+# Pre-trained checkpoints & charts (persisted in Amazon S3 artifacts prefix or Render Persistent Disk)
+models/*.pth
+outputs/*.png
+
+# Temporary/OS files
+*.tmp
+.DS_Store
+Thumbs.db
+models/
+outputs/
