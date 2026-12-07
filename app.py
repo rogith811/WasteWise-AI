@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
+import utils.config  # noqa: F401 - initializes cache & environment paths first (including GRADIO_TEMP_DIR)
 import gradio as gr
 
-import utils.config  # noqa: F401 - initializes cache & environment paths first
 from dashboard.components import CUSTOM_CSS
 from dashboard.layout import create_dashboard
-from utils.config import BASE_DIR, CACHE_DIR, MODELS_DIR, OUTPUTS_DIR
+from utils.config import BASE_DIR, CACHE_DIR, GRADIO_TEMP_DIR, MODELS_DIR, OUTPUTS_DIR, UPLOADS_CACHE_DIR
 
 
 def main() -> None:
@@ -109,7 +109,9 @@ def main() -> None:
     server_port = int(os.environ.get("PORT") or os.environ.get("GRADIO_SERVER_PORT") or "7860")
     is_render_env = bool(os.environ.get("PORT") or os.environ.get("RENDER"))
     server_name = os.environ.get("GRADIO_SERVER_NAME") or ("0.0.0.0" if is_render_env else "127.0.0.1")
-    allowed_paths = list({str(BASE_DIR), str(CACHE_DIR), str(MODELS_DIR), str(OUTPUTS_DIR)})
+    allowed_paths = list(
+        {str(BASE_DIR), str(CACHE_DIR), str(GRADIO_TEMP_DIR), str(UPLOADS_CACHE_DIR), str(MODELS_DIR), str(OUTPUTS_DIR)}
+    )
     demo.launch(
         server_name=server_name,
         server_port=server_port,

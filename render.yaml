@@ -11,6 +11,12 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.10
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
       - key: STORAGE_BACKEND
         value: s3
       - key: AWS_REGION

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import utils.config  # noqa: F401 - configure MPLCONFIGDIR before matplotlib
+import hashlib
 from pathlib import Path
+import shutil
 import threading
 from typing import Any, Generator
 
@@ -57,6 +59,7 @@ from utils.config import (
     IDX_TO_CLASS,
     MODEL_ARCHITECTURE,
     TRAINING_LOSS_PLOT_PATH,
+    UPLOADS_CACHE_DIR,
     VALIDATION_LOSS_PLOT_PATH,
 )
 
@@ -84,6 +87,61 @@ def _set_workflow_stages(**updates: str) -> dict[str, str]:
 def _get_workflow_stages() -> dict[str, str]:
     with _WORKFLOW_LOCK:
         return dict(_WORKFLOW_STAGES)
+
+
+def _mark_processing_stages_failed() -> None:
+    """Ensure no workflow stage remains stuck on 'Processing' if an operation aborts or fails."""
+    with _WORKFLOW_LOCK:
+        for key, value in _WORKFLOW_STAGES.items():
+            if value == "Processing":
+                _WORKFLOW_STAGES[key] = "Failed"
+
+
+def _persist_uploaded_image(uploaded_path: str | Path) -> Path:
+    """Copy a Gradio temporary upload into UPLOADS_CACHE_DIR while preserving exact filename."""
+    src = Path(uploaded_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Uploaded temporary image not found: {src}")
+    try:
+        src_resolved = src.resolve()
+        uploads_root = UPLOADS_CACHE_DIR.resolve()
+        if uploads_root in src_resolved.parents:
+            return src_resolved
+    except Exception:
+        pass
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    dest_dir = UPLOADS_CACHE_DIR / digest
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if not dest.exists() or dest.stat().st_size != src.stat().st_size:
+        shutil.copy2(src, dest)
+    return dest.resolve()
+
+
+def _attach_safe_image_preprocess(img_component: gr.Image) -> gr.Image:
+    """Guard gr.Image(type='filepath') against stale /tmp/gradio paths after server restarts."""
+    orig_preprocess = img_component.preprocess
+
+    def _safe_preprocess(payload: Any) -> Any:
+        if payload is not None and getattr(payload, "path", None):
+            url = getattr(payload, "url", None) or ""
+            if not str(url).startswith("data:"):
+                p = Path(str(payload.path))
+                if not p.exists():
+                    if is_registered_s3_path(p):
+                        try:
+                            ensure_local_dataset_file(p)
+                        except Exception:
+                            return None
+                    else:
+                        return None
+        try:
+            return orig_preprocess(payload)
+        except FileNotFoundError:
+            return None
+
+    img_component.preprocess = _safe_preprocess  # type: ignore[method-assign]
+    return img_component
 
 
 def _init_workflow_stages(data_dir: str | Path = DATA_DIR) -> dict[str, str]:
@@ -236,6 +294,29 @@ def _run_preprocessing_demo(image_path: str | None) -> tuple[Any, Any, str, str]
 
     _set_workflow_stages(preprocessing="Processing")
     try:
+        if isinstance(image_path, (str, Path)) and not is_registered_s3_path(image_path):
+            p = Path(image_path)
+            if not p.exists() or not p.is_file():
+                _set_workflow_stages(preprocessing="Waiting")
+                return (
+                    None,
+                    None,
+                    build_kpi_cards_html(
+                        [
+                            {
+                                "label": "Preprocessing Status",
+                                "value": "Image unavailable",
+                                "sub": "Please re-select a dataset image or upload again",
+                                "warn": True,
+                            }
+                        ]
+                    ),
+                    build_status_banner(
+                        "The temporary image file is no longer available on disk (for example after a server restart). "
+                        "Please re-select a dataset image or upload a new image.",
+                        variant="error",
+                    ),
+                )
         result = preprocess_image_cv2(image_path, training=False)
         cache_preprocessed_result(image_path, result)
         _set_workflow_stages(preprocessing="Completed")
@@ -517,6 +598,33 @@ def _run_training_stream(
                     )
                     continue
 
+                if phase == "init":
+                    progress(0.05, desc="Preparing model weights and training batches...")
+                    batch_cards = build_kpi_cards_html(
+                        [
+                            {"label": "Classification Model", "value": "Deep Learning", "sub": "Preparing backbone & splits"},
+                            {"label": "Active Epoch", "value": f"Epoch 1 / {epochs_int}", "sub": f"Batches per epoch: {total_batches}"},
+                            {"label": "Batch Size", "value": str(batch_int), "sub": "Memory-optimized streaming"},
+                            {"label": "Target Epochs", "value": str(epochs_int), "sub": "With early stopping"},
+                        ]
+                    )
+                    yield (
+                        build_status_banner(
+                            f"Initializing model weights and preparing {total_batches} training batches (batch size {batch_int})...",
+                            variant="neutral",
+                        ),
+                        batch_cards,
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                    )
+                    continue
+
                 if phase == "head_train":
                     phase_label = "Training (Frozen Backbone)"
                     frac_epoch = (batch / total_batches) * 0.8
@@ -587,6 +695,9 @@ def _run_training_stream(
                     _refresh_sidebar_status(resolved_dir),
                 )
 
+        if not final_meta or not (final_meta.get("history") or {}).get("train_loss"):
+            raise RuntimeError("Training ended before any epoch completed.")
+
         _set_workflow_stages(training="Completed")
         final_cards = build_kpi_cards_html(
             [
@@ -642,7 +753,7 @@ def _run_training_stream(
             _refresh_sidebar_status(resolved_dir),
         )
     except Exception as exc:
-        _set_workflow_stages(training="Failed")
+        _mark_processing_stages_failed()
         err_cards = build_kpi_cards_html(
             [{"label": "Training Status", "value": "Training Failed", "sub": str(exc), "warn": True}]
         )
@@ -659,6 +770,7 @@ def _run_training_stream(
             _refresh_sidebar_status(resolved_dir),
         )
     finally:
+        _mark_processing_stages_failed()
         _TRAINING_LOCK.release()
 
 
@@ -1013,7 +1125,37 @@ def _load_dataset_and_sync(
             checkpoint_path=BEST_MODEL_PATH,
             resume=False,
         ):
-            if meta.get("event") == "epoch_complete":
+            if meta.get("event") == "batch_progress":
+                phase = meta.get("phase", "train")
+                batch = int(meta.get("batch", 0))
+                total_b = max(1, int(meta.get("total_batches", 1)))
+                ep = meta.get("current_epoch", 1)
+                if phase == "init":
+                    msg = f"Automatic training: loading pretrained weights and preparing {total_b} batches..."
+                    prog_desc = "Loading backbone weights..."
+                else:
+                    lbl = "Training" if phase in ("head_train", "train") else "Validating"
+                    msg = (
+                        f"Automatic Model Training: Epoch {ep}/{epochs_int} — {lbl} batch {batch}/{total_b} "
+                        f"(Loss: {meta.get('batch_loss', 0.0):.4f}, Acc: {meta.get('batch_acc', 0.0) * 100:.2f}%)"
+                    )
+                    prog_desc = f"Auto-training Epoch {ep}/{epochs_int} batch {batch}/{total_b}"
+                progress(min(0.84, 0.35 + 0.45 * ((ep - 1 + batch / total_b) / max(1, epochs_int))), desc=prog_desc)
+                yield (
+                    build_status_banner(msg, variant="neutral"),
+                    ds_cards, ds_df, ds_plot, ds_gallery, target_path,
+                    cls_ds_banner,
+                    gr.update(value="All Categories"),
+                    gr.update(choices=choices, value=resolved_sample),
+                    gr.update(choices=choices, value=resolved_sample),
+                    resolved_sample, p_orig, p_proc, p_cards, p_banner,
+                    build_status_banner(msg, variant="neutral"),
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    resolved_sample, sample_name_html,
+                    _refresh_sidebar_status(target_path),
+                )
+            elif meta.get("event") == "epoch_complete":
                 final_meta = meta
                 hist = meta["history"]
                 ep = meta["current_epoch"]
@@ -1032,6 +1174,9 @@ def _load_dataset_and_sync(
                     resolved_sample, sample_name_html,
                     _refresh_sidebar_status(target_path),
                 )
+
+        if not final_meta or not (final_meta.get("history") or {}).get("train_loss"):
+            raise RuntimeError("Automatic training ended before any epoch completed.")
 
         _set_workflow_stages(training="Completed", evaluation="Processing")
         tr_b, tr_c, tr_d, tr_p1, tr_p2 = _initial_training_state()
@@ -1055,7 +1200,7 @@ def _load_dataset_and_sync(
             _refresh_sidebar_status(target_path),
         )
     except Exception as exc:
-        _set_workflow_stages(training="Failed")
+        _mark_processing_stages_failed()
         yield (
             build_status_banner(f"Automatic workflow error: {exc}", variant="error"),
             gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
@@ -1068,6 +1213,7 @@ def _load_dataset_and_sync(
             _refresh_sidebar_status(),
         )
     finally:
+        _mark_processing_stages_failed()
         _TRAINING_LOCK.release()
 
 
@@ -1102,6 +1248,26 @@ def _classify_image_action(
     resolved_dir = active_dir or get_shared_image_reference().get("dataset_dir") or get_default_dataset_source()
 
     target_path = image_path or get_shared_image_reference().get("selected_image_path")
+    if target_path and isinstance(target_path, (str, Path)) and not is_registered_s3_path(target_path):
+        if not Path(target_path).exists():
+            shared_fallback = get_shared_image_reference().get("selected_image_path")
+            if shared_fallback and (is_registered_s3_path(shared_fallback) or Path(shared_fallback).exists()):
+                target_path = shared_fallback
+            else:
+                _set_workflow_stages(classification="Waiting")
+                return (
+                    None,
+                    "",
+                    build_status_banner(
+                        "The temporary image file is no longer available on disk (for example after a server restart). "
+                        "Please re-select a dataset image or upload a new image.",
+                        variant="error",
+                    ),
+                    "",
+                    {},
+                    _refresh_sidebar_status(resolved_dir),
+                )
+
     if not target_path:
         _set_workflow_stages(classification="Waiting")
         return (
@@ -1292,16 +1458,29 @@ def _on_upload_external_image(
             _refresh_sidebar_status(resolved_dir),
         )
 
-    set_shared_image_reference(image_path=uploaded_path, dataset_dir=resolved_dir)
+    try:
+        persisted_path = str(_persist_uploaded_image(uploaded_path))
+    except Exception as exc:
+        _set_workflow_stages(classification="Failed")
+        return (
+            gr.update(value=None),
+            "",
+            build_status_banner(f"Uploaded image could not be read: {exc}. Please re-upload the image.", variant="error"),
+            "",
+            {},
+            _refresh_sidebar_status(resolved_dir),
+        )
+
+    set_shared_image_reference(image_path=persisted_path, dataset_dir=resolved_dir)
     if auto_mode:
-        _, name_html, status_html, pred_html, probs, sb = _classify_image_action(uploaded_path, resolved_dir)
+        _, name_html, status_html, pred_html, probs, sb = _classify_image_action(persisted_path, resolved_dir)
         return gr.update(value=None), name_html, status_html, pred_html, probs, sb
 
-    image_name_html = _build_image_name_html(uploaded_path, None)
+    image_name_html = _build_image_name_html(persisted_path, None)
     return (
         gr.update(value=None),
         image_name_html,
-        build_status_banner(f"Uploaded {Path(uploaded_path).name}. Click Predict to classify.", variant="neutral"),
+        build_status_banner(f"Uploaded {Path(persisted_path).name}. Click Predict to classify.", variant="neutral"),
         "",
         {},
         _refresh_sidebar_status(resolved_dir),
@@ -1419,11 +1598,13 @@ def create_dashboard() -> gr.Blocks:
                         num_choices_shown=250,
                     )
                     with gr.Row():
-                        prep_input_img = gr.Image(
-                            type="filepath",
-                            sources=["upload"],
-                            label="Input Image (JPG, JPEG, PNG)",
-                            height=280,
+                        prep_input_img = _attach_safe_image_preprocess(
+                            gr.Image(
+                                type="filepath",
+                                sources=["upload"],
+                                label="Input Image (JPG, JPEG, PNG)",
+                                height=280,
+                            )
                         )
                         with gr.Column():
                             prep_orig_preview = gr.Image(
@@ -1556,11 +1737,13 @@ def create_dashboard() -> gr.Blocks:
 
                     with gr.Row():
                         with gr.Column(scale=1):
-                            classify_input_img = gr.Image(
-                                type="filepath",
-                                sources=["upload"],
-                                label="Predicted Image Preview / Optional Upload (JPG, JPEG, PNG)",
-                                height=320,
+                            classify_input_img = _attach_safe_image_preprocess(
+                                gr.Image(
+                                    type="filepath",
+                                    sources=["upload"],
+                                    label="Predicted Image Preview / Optional Upload (JPG, JPEG, PNG)",
+                                    height=320,
+                                )
                             )
                             classify_image_name_html = gr.HTML("")
                             classify_btn = gr.Button("Predict", variant="primary")

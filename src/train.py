@@ -24,6 +24,7 @@ from src.model import (
     build_mobilenet_v2,
     get_device,
     get_model_summary,
+    invalidate_model_cache,
     preload_saved_model,
     save_checkpoint,
     set_feature_grad_mode,
@@ -273,7 +274,7 @@ def iter_train_epochs(
     learning_rate: float = DEFAULT_LEARNING_RATE,
     checkpoint_path: str | Path = BEST_MODEL_PATH,
     resume: bool = False,
-    batch_update_interval: int = 8,
+    batch_update_interval: int = 2,
     patience: int = EARLY_STOPPING_PATIENCE,
 ):
     """CPU-optimized training: frozen feature extraction first, selective fine-tuning only if needed, with early stopping."""
@@ -307,10 +308,9 @@ def iter_train_epochs(
         pin_memory=False,
     )
 
-    model = build_mobilenet_v2(pretrained=True, unfreeze_from_block=UNFREEZE_FROM_BLOCK).to(device)
-    summary = get_model_summary(model)
-
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    # Release any preloaded inference checkpoint before allocating training weights
+    invalidate_model_cache()
+    gc.collect()
 
     history: dict[str, list[float]] = {
         "train_loss": [],
@@ -322,6 +322,34 @@ def iter_train_epochs(
     best_val_loss = float("inf")
     best_epoch = 0
     start_epoch = 1
+
+    yield {
+        "event": "batch_progress",
+        "architecture": MODEL_ARCHITECTURE,
+        "device": str(device),
+        "epochs": 0,
+        "target_epochs": int(epochs),
+        "current_epoch": 1,
+        "batch_size": int(batch_size),
+        "learning_rate": float(learning_rate),
+        "best_epoch": 0,
+        "best_val_accuracy": 0.0,
+        "best_val_loss": 0.0,
+        "data_dir": str(data_dir).strip() if is_s3_uri(data_dir) else str(Path(data_dir).resolve()),
+        "category_counts": dict(splits["info"]["raw_counts"]),
+        "split_counts": splits["split_counts"],
+        "history": {k: [] for k in history},
+        "phase": "init",
+        "batch": 0,
+        "total_batches": max(1, len(train_loader_aug)),
+        "batch_loss": 0.0,
+        "batch_acc": 0.0,
+    }
+
+    model = build_mobilenet_v2(pretrained=True, unfreeze_from_block=UNFREEZE_FROM_BLOCK).to(device)
+    summary = get_model_summary(model)
+
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
     if resume:
         resume_path = _resolve_resume_checkpoint(best_ckpt_path)
@@ -417,6 +445,7 @@ def iter_train_epochs(
         train_fig, val_fig = generate_training_plots(history)
         plt.close(train_fig)
         plt.close(val_fig)
+        plt.close("all")
 
         print(
             f"Epoch [{epoch_num}/{epochs}] ({stage_label}) "
@@ -438,6 +467,7 @@ def iter_train_epochs(
         train_fig, val_fig = generate_training_plots(history)
         plt.close(train_fig)
         plt.close(val_fig)
+        plt.close("all")
         metadata = _build_metadata("epoch_complete", len(history["train_loss"]), stage="Completed")
         TRAINING_HISTORY_PATH.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         for _art in (TRAINING_HISTORY_PATH, TRAINING_LOSS_PLOT_PATH, VALIDATION_LOSS_PLOT_PATH):

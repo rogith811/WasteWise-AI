@@ -16,8 +16,18 @@ CACHE_DIR: Path = STORAGE_ROOT / ".cache"
 MPL_CACHE_DIR: Path = CACHE_DIR / "matplotlib"
 TORCH_CACHE_DIR: Path = CACHE_DIR / "torch"
 S3_CACHE_DIR: Path = CACHE_DIR / "s3_dataset"
+GRADIO_TEMP_DIR: Path = CACHE_DIR / "gradio_tmp"
+UPLOADS_CACHE_DIR: Path = CACHE_DIR / "uploads"
 
-for _directory in (MODELS_DIR, OUTPUTS_DIR, MPL_CACHE_DIR, TORCH_CACHE_DIR, S3_CACHE_DIR):
+for _directory in (
+    MODELS_DIR,
+    OUTPUTS_DIR,
+    MPL_CACHE_DIR,
+    TORCH_CACHE_DIR,
+    S3_CACHE_DIR,
+    GRADIO_TEMP_DIR,
+    UPLOADS_CACHE_DIR,
+):
     _directory.mkdir(parents=True, exist_ok=True)
 
 # Amazon S3 cloud storage configuration (read exclusively from environment variables)
@@ -34,9 +44,16 @@ S3_CACHE_TTL_SECONDS: int = int(os.environ.get("S3_CACHE_TTL_SECONDS", "300"))
 S3_CONNECT_TIMEOUT: int = int(os.environ.get("S3_CONNECT_TIMEOUT", "10"))
 S3_READ_TIMEOUT: int = int(os.environ.get("S3_READ_TIMEOUT", "30"))
 
-# Keep Matplotlib and PyTorch caches inside writable project directories
+# Keep Matplotlib, PyTorch, and Gradio caches inside writable project/storage directories
 os.environ.setdefault("MPLCONFIGDIR", str(MPL_CACHE_DIR))
 os.environ.setdefault("TORCH_HOME", str(TORCH_CACHE_DIR))
+os.environ.setdefault("GRADIO_TEMP_DIR", str(GRADIO_TEMP_DIR))
+
+if os.environ.get("RENDER") or os.environ.get("PORT"):
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 # Ensure SSL certificate bundle is available on Windows for downloading pretrained weights
 try:
